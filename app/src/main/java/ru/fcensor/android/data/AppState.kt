@@ -46,6 +46,31 @@ class AppState(private val context: Context) {
     private var activeSearchQuery = ""
     private val browseCache = AccountBrowseCache<String, BrowsePage>(20)
     private val playbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val cacheWriter = SequentialLibraryCacheWriter(playbackScope) { write ->
+        withContext(Dispatchers.IO) {
+            prefs.edit().apply { write.entries.forEach { (key, json) -> putString(key, json) } }.commit()
+        }
+    }
+    private val catalogRefresh = RefreshOperation(playbackScope)
+    private val accountRefresh = RefreshOperation(playbackScope)
+    private val connectionRefresh = RefreshOperation(playbackScope)
+    private val ownedPlaylistRefresh = RefreshOperation(playbackScope)
+    private val likedPlaylistRefresh = RefreshOperation(playbackScope)
+    private val stationsRefresh = RefreshOperation(playbackScope)
+    private val reactions = ExplicitReactionCoordinator<ReactionIntent>(playbackScope)
+    private data class ReactionIntent(val dislike: Boolean, val desired: Boolean)
+    private class AccountRequest(val uid: String, val token: String, val generation: Long) {
+        val key: String get() = "$generation:$uid"
+    }
+    private var sessionToken = app.tokenStore.read()
+    private var accountGeneration = 0L
+    private var connecting = false
+    private var reactionRevision = 0L
+    private var lastLikesSync = 0L
+    private var lastStatusSync = 0L
+    private var lastOwnedPlaylistSync = 0L
+    private var lastLikedPlaylistSync = 0L
+    private var lastStationsSync = 0L
     private var playbackPlayer: Player? = null
     private var playbackListener: Player.Listener? = null
     private var playbackTimer: Job? = null
@@ -71,15 +96,35 @@ class AppState(private val context: Context) {
     private data class ArtistAlbumsPage(val value: Pair<List<MusicAlbum>, Boolean>) : BrowsePage
     private data class AlbumTracksPage(val value: Pair<MusicAlbum, List<YandexTrack>>) : BrowsePage
 
-    var connected by mutableStateOf(app.tokenStore.read() != null)
+    var connected by mutableStateOf(sessionToken != null)
         private set
-    var accountId by mutableStateOf(prefs.getString("account_id", null))
+    var accountId by mutableStateOf(prefs.getString("account_id", null).takeIf { connected })
         private set
-    var liked by mutableStateOf(loadTracks("liked_tracks"))
+    var liked by mutableStateOf(if (connected) loadTracks(accountCacheKey("liked_tracks")) else emptyList())
         private set
-    var disliked by mutableStateOf(loadStringSet("disliked_tracks"))
+    var disliked by mutableStateOf(if (connected) loadStringSet(accountCacheKey("disliked_tracks")) else emptySet())
         private set
-    var playlists by mutableStateOf(emptyList<MusicPlaylist>())
+    private var playlistCategories = loadPlaylistCategories(accountId)
+    var playlists by mutableStateOf(playlistCategories.merged)
+        private set
+    private var ownedPlaylistLoading by mutableStateOf(false)
+    private var likedPlaylistLoading by mutableStateOf(false)
+    val playlistsLoading: Boolean get() = ownedPlaylistLoading || likedPlaylistLoading
+    private var ownedPlaylistNotice by mutableStateOf<String?>(null)
+    private var likedPlaylistNotice by mutableStateOf<String?>(null)
+    val playlistNotice: String? get() = listOfNotNull(ownedPlaylistNotice, likedPlaylistNotice).takeIf { it.isNotEmpty() }?.joinToString("\n")
+    private var ownedPlaylistCacheNotice by mutableStateOf<String?>(null)
+    private var likedPlaylistCacheNotice by mutableStateOf<String?>(null)
+    private var reactionCacheNotice by mutableStateOf<String?>(null)
+    val cacheNotice: String? get() = listOfNotNull(ownedPlaylistCacheNotice, likedPlaylistCacheNotice, reactionCacheNotice)
+        .distinct().takeIf { it.isNotEmpty() }?.joinToString("\n")
+    var accountNotice by mutableStateOf<String?>(null)
+        private set
+    var likesNotice by mutableStateOf<String?>(null)
+        private set
+    var dislikesNotice by mutableStateOf<String?>(null)
+        private set
+    var stationsNotice by mutableStateOf<String?>(null)
         private set
     var artists by mutableStateOf(emptyList<Artist>())
         private set
@@ -136,10 +181,8 @@ class AppState(private val context: Context) {
 
     suspend fun initialize() = coroutineScope {
         launch { refreshCatalog(false) }
-        launch {
-            if (connected) refreshAccount(false)
-            if (connected) loadStations()
-        }
+        launch { if (connected) refreshAccount(false) }
+        launch { if (connected) loadStations(false) }
         launch { refreshDownloads() }
         requestTrackMetadata(queue.map(QueuedTrack::track))
     }
@@ -159,6 +202,7 @@ class AppState(private val context: Context) {
         }
         if (pendingMetadataIds.isEmpty() || metadataHydrationJob?.isActive == true) return
         val account = accountId
+        val token = sessionToken ?: return
         val generation = metadataGeneration
         metadataHydrationJob = playbackScope.launch {
             delay(120) // Collect visible rows and queue entries into one request.
@@ -168,7 +212,7 @@ class AppState(private val context: Context) {
                 pendingMetadataIds.removeAll(ids.toSet())
                 ids.forEach { metadataAttempts[it] = android.os.SystemClock.elapsedRealtime() }
                 try {
-                    val found = withContext(Dispatchers.IO) { app.musicApi.tracks(ids) }
+                    val found = withContext(Dispatchers.IO) { app.musicApi.tracks(ids, token) }
                     if (generation != metadataGeneration || accountId != account || !connected) return@launch
                     storeTrackMetadata(found)
                 } catch (cancelled: CancellationException) { throw cancelled }
@@ -217,27 +261,41 @@ class AppState(private val context: Context) {
                 QueueStore.save(context, updated, active.currentMediaItemIndex.coerceAtLeast(0), active.currentPosition)
             } ?: QueueStore.restore(context)?.let { QueueStore.save(context, updated, it.index, it.positionMs) }
         }
-        prefs.edit().putString("liked_tracks", encodeTracks(liked))
-            .putString("history_tracks", encodeTracks(loadTracks("history_tracks").map { displayTrack(it) })).apply()
+        accountId?.takeIf { connected }?.let(::saveReactionCache)
+        prefs.edit().putString("history_tracks", encodeTracks(loadTracks("history_tracks").map { displayTrack(it) })).apply()
         if (changed) refreshVisibleLocalSearch()
     }
 
+    suspend fun refreshMain(force: Boolean = true) = coroutineScope {
+        launch { refreshCatalog(force) }
+        launch { refreshAccount(force) }
+        launch { loadStations(force) }
+    }
+
+    suspend fun refreshCollection(force: Boolean = true) = coroutineScope {
+        launch { refreshCatalog(force) }
+        launch { refreshAccount(force) }
+    }
+
     suspend fun refreshCatalog(force: Boolean) {
-        catalogLoading = true
-        try {
-            app.catalog.awaitLoaded()
-            catalogCount = app.catalog.all().size
-            catalogLoading = catalogCount == 0
-            refreshVisibleLocalSearch()
-            catalogCount = app.catalog.refresh(force)
-            catalogNotice = null
-            catalogRevision++
-            refreshVisibleLocalSearch()
-            rememberApiMetadata(liked + queue.map(QueuedTrack::track))
-            requestTrackMetadata(queue.map(QueuedTrack::track))
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) { catalogNotice = error.message ?: "Не удалось обновить базу замен." }
-        finally { catalogLoading = false }
+        if (!force && !catalogRefresh.isRunning && catalogCount > 0 && System.currentTimeMillis() - app.catalog.lastUpdated < 600_000) return
+        catalogRefresh.run {
+            catalogLoading = true
+            try {
+                app.catalog.awaitLoaded()
+                catalogCount = app.catalog.all().size
+                refreshVisibleLocalSearch()
+                // Every actual fetch revalidates the CDN, including a manual caller joining an automatic request.
+                catalogCount = app.catalog.refresh(true)
+                catalogNotice = null
+                catalogRevision++
+                refreshVisibleLocalSearch()
+                rememberApiMetadata(liked + queue.map(QueuedTrack::track))
+                requestTrackMetadata(queue.map(QueuedTrack::track))
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { catalogNotice = error.message ?: "Не удалось обновить базу замен. Сохранённая база доступна." }
+            finally { catalogLoading = false }
+        }
     }
 
     private suspend fun refreshVisibleLocalSearch() {
@@ -255,60 +313,196 @@ class AppState(private val context: Context) {
         withContext(Dispatchers.IO) { app.musicApi.setWaveSettings("user:onyourwave", mood, diversity, language) }
     }
 
+    private fun captureAccount(): AccountRequest? {
+        if (!connected || connecting) return null
+        return AccountRequest(accountId ?: return null, sessionToken ?: return null, accountGeneration)
+    }
+
+    private fun isCurrent(request: AccountRequest): Boolean = connected && !connecting &&
+        accountGeneration == request.generation && accountId == request.uid && sessionToken == request.token
+
+    private fun cancelAccountOperations() {
+        connectionRefresh.cancel(); accountRefresh.cancel(); ownedPlaylistRefresh.cancel(); likedPlaylistRefresh.cancel()
+        stationsRefresh.cancel(); reactions.cancel()
+        loading = false; ownedPlaylistLoading = false; likedPlaylistLoading = false
+        lastLikesSync = 0; lastStatusSync = 0; lastOwnedPlaylistSync = 0; lastLikedPlaylistSync = 0; lastStationsSync = 0
+    }
+
     suspend fun connect(token: String) {
-        loading = true
-        try {
-            val snapshot = withContext(Dispatchers.IO) { app.musicApi.account(token.trim()) }
-            clearWave()
-            cancelMetadataRequests()
-            val switched = accountId != null && accountId != snapshot.uid
-            if (switched) cancelPendingDownloads()
-            app.tokenStore.save(token)
-            browseCache.reset("account:${snapshot.uid}")
-            accountId = snapshot.uid
-            liked = snapshot.liked
-            rememberApiMetadata(snapshot.liked)
-            connected = true
-            prefs.edit().putString("account_id", snapshot.uid).putLong("account_epoch", System.currentTimeMillis())
-                .putString("liked_tracks", encodeTracks(snapshot.liked)).apply()
-            if (switched) {
-                disliked = emptySet()
-                playlists = emptyList()
-                prefs.edit().remove("disliked_tracks").remove("recent_searches").apply()
-                recentSearches = emptyList()
-            }
-            refreshAccount(true)
-            loadStations()
-            message = "Аккаунт подключён. Загружено треков: ${liked.size}."
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) {
-            message = error.message ?: "Не удалось подключить аккаунт. Проверьте токен и интернет."
-        } finally { loading = false }
+        val clean = token.trim()
+        if (clean.isBlank()) { message = "Введите токен Яндекс Музыки."; return }
+        val generation = ++accountGeneration
+        cancelAccountOperations()
+        cancelMetadataRequests()
+        searchGeneration++
+        connecting = true
+        connectionRefresh.run("connect:$generation") {
+            loading = true
+            try {
+                val uid = withContext(Dispatchers.IO) { app.musicApi.accountUid(clean) }
+                currentCoroutineContext().ensureActive()
+                if (generation != accountGeneration) return@run
+                val switched = accountId != uid
+                clearWave()
+                if (switched) cancelPendingDownloads()
+                app.tokenStore.save(clean)
+                sessionToken = clean
+                browseCache.reset("account:$uid")
+                accountId = uid
+                connected = true
+                connecting = false
+                if (switched) {
+                    liked = loadTracks("liked_tracks_$uid")
+                    disliked = loadStringSet("disliked_tracks_$uid")
+                    recentSearches = emptyList()
+                }
+                playlistCategories = loadPlaylistCategories(uid)
+                playlists = playlistCategories.merged
+                ownedPlaylistNotice = null; likedPlaylistNotice = null
+                ownedPlaylistCacheNotice = null; likedPlaylistCacheNotice = null; reactionCacheNotice = null
+                accountNotice = null; likesNotice = null; dislikesNotice = null; stationsNotice = null
+                val epoch = maxOf(System.currentTimeMillis(), prefs.getLong("account_epoch", 0) + 1)
+                prefs.edit().putString("account_id", uid).putLong("account_epoch", epoch)
+                    .putString("liked_tracks", encodeTracks(liked)).putString("disliked_tracks", JSONArray(disliked.toList()).toString())
+                    .apply { if (switched) remove("recent_searches") }.apply()
+                coroutineScope { launch { refreshAccount(true) }; launch { loadStations(true) } }
+                if (generation == accountGeneration) message = "Аккаунт подключён. Загружено треков: ${liked.size}."
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) {
+                if (generation == accountGeneration) message = error.message ?: "Не удалось подключить аккаунт. Проверьте токен и интернет."
+            } finally { if (generation == accountGeneration) { connecting = false; loading = false } }
+        }
     }
 
     suspend fun refreshAccount(force: Boolean = true) {
-        if (!connected) return
-        val uid = accountId ?: return
-        loading = true
-        try {
-            val snapshot = withContext(Dispatchers.IO) { app.musicApi.account() }
-            if (accountId != uid || snapshot.uid != uid) return
-            liked = snapshot.liked
-            rememberApiMetadata(snapshot.liked)
-            prefs.edit().putString("liked_tracks", encodeTracks(liked)).apply()
-            withContext(Dispatchers.IO) {
-                runCatching { app.musicApi.dislikes(uid) }.getOrDefault(disliked) to
-                    runCatching { app.musicApi.playlists(uid) }.getOrDefault(playlists)
-            }.let { (foundDislikes, foundPlaylists) ->
-                disliked = foundDislikes
-                playlists = foundPlaylists
-                prefs.edit().putString("disliked_tracks", JSONArray(foundDislikes.toList()).toString()).apply()
+        if (connected && accountId == null && !connecting) { sessionToken?.let { connect(it) }; return }
+        val request = captureAccount() ?: return
+        coroutineScope {
+            // A lightweight playlist check never occupies the operation a manual likes refresh joins.
+            launch { loadPlaylists(force) }
+            val now = System.currentTimeMillis()
+            if (!force && !accountRefresh.isRunning && now - lastLikesSync < 180_000 && now - lastStatusSync < 180_000) return@coroutineScope
+            launch {
+                accountRefresh.run(request.key) {
+                    if (!isCurrent(request)) return@run
+                    loading = true
+                    try {
+                        coroutineScope {
+                            // Every actual operation fetches fresh tracks, including a manual caller joining an automatic request.
+                            launch { refreshAccountStatus(request, true) }
+                            launch { refreshLikedTracks(request, true) }
+                            launch { refreshDislikedTracks(request) }
+                        }
+                    } finally { if (isCurrent(request)) loading = false }
+                }
             }
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) {
-            if (force) message = error.message ?: "Не удалось обновить коллекцию."
-        } finally { loading = false }
+        }
     }
+
+    private suspend fun refreshAccountStatus(request: AccountRequest, force: Boolean) {
+        if (!force && System.currentTimeMillis() - lastStatusSync < 180_000) return
+        try {
+            val uid = withContext(Dispatchers.IO) { app.musicApi.accountUid(request.token) }
+            currentCoroutineContext().ensureActive()
+            if (!isCurrent(request)) return
+            if (uid != request.uid) throw ApiException("Аккаунт изменился. Подключи его заново.")
+            accountNotice = null
+            lastStatusSync = System.currentTimeMillis()
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) { if (isCurrent(request)) accountNotice = error.message ?: "Не удалось проверить аккаунт." }
+    }
+
+    private suspend fun refreshLikedTracks(request: AccountRequest, force: Boolean) {
+        if (!force && System.currentTimeMillis() - lastLikesSync < 180_000) return
+        val revision = reactionRevision
+        try {
+            val found = withContext(Dispatchers.IO) { app.musicApi.likedTracks(request.uid, request.token) }
+            currentCoroutineContext().ensureActive()
+            if (!isCurrent(request) || revision != reactionRevision) return
+            liked = found.map { displayTrack(it) }
+            rememberApiMetadata(found)
+            saveReactionCache(request.uid)
+            likesNotice = null
+            lastLikesSync = System.currentTimeMillis()
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) { if (isCurrent(request)) likesNotice = error.message ?: "Не удалось обновить любимые песни. Сохранённые песни доступны." }
+    }
+
+    private suspend fun refreshDislikedTracks(request: AccountRequest) {
+        val revision = reactionRevision
+        try {
+            val found = withContext(Dispatchers.IO) { app.musicApi.dislikes(request.uid, request.token) }
+            currentCoroutineContext().ensureActive()
+            if (!isCurrent(request) || revision != reactionRevision) return
+            disliked = found
+            saveReactionCache(request.uid)
+            dislikesNotice = null
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) { if (isCurrent(request)) dislikesNotice = error.message ?: "Не удалось обновить дизлайки." }
+    }
+
+    suspend fun loadPlaylists(force: Boolean = true) = coroutineScope {
+        val request = captureAccount() ?: return@coroutineScope
+        launch { refreshPlaylistCategory(request, force, owned = true) }
+        launch { refreshPlaylistCategory(request, force, owned = false) }
+    }
+
+    private suspend fun refreshPlaylistCategory(request: AccountRequest, force: Boolean, owned: Boolean) {
+        val operation = if (owned) ownedPlaylistRefresh else likedPlaylistRefresh
+        val lastSync = if (owned) lastOwnedPlaylistSync else lastLikedPlaylistSync
+        if (!force && !operation.isRunning && System.currentTimeMillis() - lastSync < 60_000) return
+        operation.run(request.key) {
+            if (!isCurrent(request)) return@run
+            if (owned) ownedPlaylistLoading = true else likedPlaylistLoading = true
+            try {
+                val found = withContext(Dispatchers.IO) {
+                    if (owned) app.musicApi.ownedPlaylists(request.uid, request.token) else app.musicApi.likedPlaylists(request.uid, request.token)
+                }
+                currentCoroutineContext().ensureActive()
+                if (!isCurrent(request)) return@run
+                playlistCategories = if (owned) playlistCategories.applying(owned = found) else playlistCategories.applying(liked = found)
+                playlists = playlistCategories.merged
+                val category = if (owned) "playlists_owned" else "playlists_liked"
+                cacheWriter.enqueue(request.uid, mapOf(category to encodePlaylistList(found))) { saved ->
+                    if (isCurrent(request)) {
+                        val notice = if (saved) null else "Плейлисты обновлены, но кеш не сохранён. Проверь свободное место на устройстве."
+                        if (owned) ownedPlaylistCacheNotice = notice else likedPlaylistCacheNotice = notice
+                    }
+                }
+                if (owned) { ownedPlaylistNotice = null; lastOwnedPlaylistSync = System.currentTimeMillis() }
+                else { likedPlaylistNotice = null; lastLikedPlaylistSync = System.currentTimeMillis() }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) {
+                if (isCurrent(request)) {
+                    val notice = (if (owned) "Свои плейлисты: " else "Сохранённые плейлисты: ") + (error.message ?: "не удалось обновить. Сохранённый список доступен.")
+                    if (owned) ownedPlaylistNotice = notice else likedPlaylistNotice = notice
+                }
+            } finally {
+                if (isCurrent(request)) { if (owned) ownedPlaylistLoading = false else likedPlaylistLoading = false }
+            }
+        }
+    }
+
+    private fun playlistCacheKey(uid: String, owned: Boolean) = "playlists_${if (owned) "owned" else "liked"}_$uid"
+    private fun loadPlaylistCategories(uid: String?): PlaylistCategories {
+        if (uid == null) return PlaylistCategories()
+        fun read(owned: Boolean) = runCatching { parsePlaylistList(JSONArray(prefs.getString(playlistCacheKey(uid, owned), "[]"))) }.getOrDefault(emptyList())
+        return PlaylistCategories(read(true), read(false))
+    }
+
+    private fun saveReactionCache(uid: String) {
+        val encodedLikes = encodeTracks(liked)
+        val encodedDislikes = JSONArray(disliked.toList()).toString()
+        val generation = accountGeneration
+        cacheWriter.enqueue(uid, mapOf("liked_tracks" to encodedLikes, "disliked_tracks" to encodedDislikes)) { saved ->
+            if (connected && accountId == uid && accountGeneration == generation) {
+                reactionCacheNotice = if (saved) null else "Коллекция обновлена, но кеш не сохранён. Проверь свободное место на устройстве."
+            }
+        }
+    }
+
+    private fun accountCacheKey(category: String): String = accountId?.let { "${category}_$it" }
+        ?.takeIf(prefs::contains) ?: category
 
     suspend fun search(query: String) {
         val clean = query.trim()
@@ -332,10 +526,10 @@ class AppState(private val context: Context) {
                     else "Поиск в базе замен. Для поиска в Яндекс Музыке подключи аккаунт."
                 return
             }
-            val searchAccountId = accountId
-            val response = withTimeout(8_000) { app.musicApi.searchAsync(clean) }
+            val searchAccount = captureAccount() ?: return
+            val response = withTimeout(8_000) { app.musicApi.searchAsync(clean, searchAccount.token) }
             val latestLocal = withContext(Dispatchers.Default) { app.catalog.search(clean) }
-            if (generation != searchGeneration || !connected || accountId != searchAccountId) return
+            if (generation != searchGeneration || !isCurrent(searchAccount)) return
             rememberApiMetadata(response.tracks)
             results = mergeTracks(response.tracks, latestLocal.tracks, cached.first)
             artists = mergeArtists(response.artists, latestLocal.artists + cached.second)
@@ -393,10 +587,20 @@ class AppState(private val context: Context) {
         return tracks to artists
     }
 
-    suspend fun loadStations() {
-        try { stations = withContext(Dispatchers.IO) { app.musicApi.waveStations() } }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) { message = error.message ?: "Не удалось загрузить сценарии волны." }
+    suspend fun loadStations(force: Boolean = true) {
+        val request = captureAccount() ?: return
+        if (!force && !stationsRefresh.isRunning && System.currentTimeMillis() - lastStationsSync < 600_000) return
+        stationsRefresh.run(request.key) {
+            try {
+                val found = withContext(Dispatchers.IO) { app.musicApi.waveStations(request.token) }
+                currentCoroutineContext().ensureActive()
+                if (!isCurrent(request)) return@run
+                stations = found
+                stationsNotice = null
+                lastStationsSync = System.currentTimeMillis()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { if (isCurrent(request)) stationsNotice = error.message ?: "Не удалось загрузить сценарии волны." }
+        }
     }
 
     suspend fun startWave(station: WaveStation, controller: Player, after: String? = null, seed: YandexTrack? = null, automatic: Boolean = false) {
@@ -631,21 +835,41 @@ class AppState(private val context: Context) {
     }
 
     suspend fun toggleReaction(track: YandexTrack, isDislike: Boolean) {
-        val uid = accountId ?: run { message = "Сначала подключите аккаунт Яндекс Музыки."; return }
-        val wasSet = if (isDislike) track.id in disliked else liked.any { it.id == track.id }
-        try {
-            val ok = withContext(Dispatchers.IO) { app.musicApi.react(uid, track.id, isDislike, wasSet) }
-            if (!ok) throw ApiException("Яндекс не подтвердил реакцию. Попробуйте ещё раз.")
-            if (isDislike) {
-                disliked = if (wasSet) disliked - track.id else disliked + track.id
-                if (!wasSet) liked = liked.filterNot { it.id == track.id }
-            } else {
-                liked = if (wasSet) liked.filterNot { it.id == track.id } else listOf(track) + liked.filterNot { it.id == track.id }
-                if (!wasSet) disliked = disliked - track.id
+        if (isDislike) setReaction(track, ReactionIntent(true, track.id !in disliked))
+        else setLiked(track, liked.none { it.id == track.id })
+    }
+
+    suspend fun setLiked(track: YandexTrack, desired: Boolean): Boolean = setReaction(track, ReactionIntent(false, desired))
+
+    private suspend fun setReaction(track: YandexTrack, intent: ReactionIntent): Boolean {
+        val request = captureAccount() ?: run { message = "Сначала подключите аккаунт Яндекс Музыки."; return false }
+        reactionRevision++
+        return reactions.set("${request.key}:${track.id}", intent,
+            alreadySet = { isCurrent(request) && (if (intent.dislike) track.id in disliked else liked.any { it.id == track.id }) == intent.desired }) {
+            if (!isCurrent(request)) return@set false
+            try {
+                val ok = withContext(Dispatchers.IO) {
+                    app.musicApi.react(request.uid, track.id, intent.dislike, !intent.desired, request.token)
+                }
+                currentCoroutineContext().ensureActive()
+                if (!isCurrent(request)) return@set false
+                if (!ok) throw ApiException("Яндекс не подтвердил реакцию. Попробуйте ещё раз.")
+                if (intent.dislike) {
+                    disliked = if (intent.desired) disliked + track.id else disliked - track.id
+                    if (intent.desired) liked = liked.filterNot { it.id == track.id }
+                } else {
+                    liked = if (intent.desired) listOf(displayTrack(track)) + liked.filterNot { it.id == track.id } else liked.filterNot { it.id == track.id }
+                    if (intent.desired) disliked = disliked - track.id
+                }
+                reactionRevision++
+                saveReactionCache(request.uid)
+                true
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) {
+                if (isCurrent(request)) message = error.message ?: "Не удалось синхронизировать реакцию."
+                false
             }
-            prefs.edit().putString("liked_tracks", encodeTracks(liked))
-                .putString("disliked_tracks", JSONArray(disliked.toList()).toString()).apply()
-        } catch (error: Exception) { message = error.message ?: "Не удалось синхронизировать реакцию." }
+        }
     }
 
     fun toggleFavorite(id: String) {
@@ -797,36 +1021,7 @@ class AppState(private val context: Context) {
 
     @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
     fun downloadOffline(track: YandexTrack, choice: TrackVersionChoice = choiceFor(track.id)) {
-        val replacement = app.catalog.find(track.id)
-        if (choice == TrackVersionChoice.ORIGINAL && !connected) {
-            message = "Для оригинальной версии сначала подключите аккаунт Яндекс Музыки."
-            return
-        }
-        if (replacement == null && !connected) {
-            message = "Этой песне требуется подключение к Яндекс Музыке."
-            return
-        }
-        val effectiveVersion = if (choice == TrackVersionChoice.AUTOMATIC) TrackVersionChoice.AUTOMATIC else choice
-        val queued = QueuedTrack(track, effectiveVersion)
-        val uri = TrackMediaItem.uri(queued)
-        val id = "${track.id}@${effectiveVersion.name}"
-        val existing = runCatching { app.downloadManager.downloadIndex.getDownload(id) }.getOrNull()
-        if (existing?.state == Download.STATE_COMPLETED) { message = "Песня уже сохранена для офлайн-прослушивания."; return }
-        val estimate = estimatedOfflineBytes(track.durationMs)
-        if (projectedOfflineUsage(excludingId = id, incomingBytes = estimate) > offlineStorageLimit) {
-            message = "Не хватает места в выбранном лимите. Удалите загрузки или увеличьте его в настройках."
-            return
-        }
-        val data = JSONObject().put("trackId", track.id).put("title", track.title).put("artist", track.artist)
-            .put("cover", track.cover).put("durationMs", track.durationMs).put("artistId", track.artistId)
-            .put("albumId", track.albumId).put("albumTitle", track.albumTitle).put("albumYear", track.albumYear)
-            .put("albumPosition", track.albumPosition).put("isLocal", track.isLocal).put("version", effectiveVersion.name)
-            .toString().toByteArray(Charsets.UTF_8)
-        try {
-            val request = DownloadRequest.Builder(id, uri).setMimeType("audio/mpeg").setData(data).build()
-            DownloadService.sendAddDownload(context, OfflineDownloadService::class.java, request, true)
-            message = "Песня добавлена в фоновые загрузки."
-        } catch (error: Exception) { message = error.message ?: "Не удалось начать загрузку." }
+        queueOfflineDownload(track, choice)
     }
 
     @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
@@ -903,7 +1098,7 @@ class AppState(private val context: Context) {
     }
 
     fun startOffline(entry: OfflineDownloadEntry, controller: MediaController) {
-        val queued = listOf(QueuedTrack(entry.track, entry.version))
+        val queued = listOf(QueuedTrack(entry.track, entry.version, cacheUri = entry.uri))
         clearWave()
         handledQueueEnd = false
         queue = queued
@@ -951,6 +1146,11 @@ class AppState(private val context: Context) {
     fun updateSleepDeadline(value: Long) { sleepDeadline = value; prefs.edit().putLong("sleep_deadline", value).apply() }
 
     fun disconnect() {
+        accountGeneration++
+        connecting = false
+        cancelAccountOperations()
+        searchGeneration++
+        sessionToken = null
         clearWave()
         cancelMetadataRequests()
         cancelPendingDownloads()
@@ -959,37 +1159,50 @@ class AppState(private val context: Context) {
         connected = false
         accountId = null
         liked = emptyList(); disliked = emptySet(); playlists = emptyList()
+        playlistCategories = PlaylistCategories()
+        stations = emptyList()
+        ownedPlaylistNotice = null; likedPlaylistNotice = null
+        ownedPlaylistCacheNotice = null; likedPlaylistCacheNotice = null; reactionCacheNotice = null
+        accountNotice = null; likesNotice = null; dislikesNotice = null; stationsNotice = null
         prefs.edit().remove("account_id").remove("liked_tracks").remove("disliked_tracks").apply()
     }
 
-    suspend fun artistDetails(id: String): Pair<Artist, List<YandexTrack>> = cachedBrowsePage("artist:$id") {
-        ArtistDetailsPage(app.musicApi.artistDetails(id))
+    suspend fun artistDetails(id: String): Pair<Artist, List<YandexTrack>> = cachedBrowsePage("artist:$id") { token ->
+        ArtistDetailsPage(app.musicApi.artistDetails(id, token))
     }.value.also { rememberApiMetadata(it.second) }
 
-    suspend fun artistAlbums(id: String, page: Int): Pair<List<MusicAlbum>, Boolean> = cachedBrowsePage("artist-albums:$id:$page") {
-        ArtistAlbumsPage(app.musicApi.artistAlbums(id, page))
+    suspend fun artistAlbums(id: String, page: Int): Pair<List<MusicAlbum>, Boolean> = cachedBrowsePage("artist-albums:$id:$page") { token ->
+        ArtistAlbumsPage(app.musicApi.artistAlbums(id, page, token))
     }.value
 
-    suspend fun albumTracks(id: String): Pair<MusicAlbum, List<YandexTrack>> = cachedBrowsePage("album:$id") {
-        AlbumTracksPage(app.musicApi.albumTracks(id))
+    suspend fun albumTracks(id: String): Pair<MusicAlbum, List<YandexTrack>> = cachedBrowsePage("album:$id") { token ->
+        AlbumTracksPage(app.musicApi.albumTracks(id, token))
     }.value.also { rememberApiMetadata(it.second) }
 
     private fun browseAccountKey(): String = if (connected) "account:${accountId.orEmpty()}" else "disconnected"
 
-    private suspend inline fun <reified T : BrowsePage> cachedBrowsePage(key: String, crossinline load: () -> T): T {
+    private suspend inline fun <reified T : BrowsePage> cachedBrowsePage(key: String, crossinline load: (String) -> T): T {
         currentCoroutineContext().ensureActive()
+        val identity = captureAccount() ?: throw CancellationException("Account unavailable")
         val account = browseAccountKey()
         val request = browseCache.capture(account)
         (browseCache.get(request, key) as? T)?.let { return it }
-        val result = withContext(Dispatchers.IO) { load() }
+        val result = withContext(Dispatchers.IO) { load(identity.token) }
         currentCoroutineContext().ensureActive()
-        if (browseAccountKey() != account || !browseCache.put(request, key, result)) {
+        if (!isCurrent(identity) || browseAccountKey() != account || !browseCache.put(request, key, result)) {
             throw CancellationException("Аккаунт изменился во время загрузки страницы.")
         }
         return result
     }
-    suspend fun playlistTracks(playlist: MusicPlaylist) = withContext(Dispatchers.IO) { app.musicApi.playlistTracks(playlist) }
-        .also { rememberApiMetadata(it) }
+    suspend fun playlistTracks(playlist: MusicPlaylist): List<YandexTrack> {
+        val request = captureAccount() ?: throw CancellationException("Account unavailable")
+        val found = withContext(Dispatchers.IO) { app.musicApi.playlistTracks(playlist, request.token) }
+        currentCoroutineContext().ensureActive()
+        if (!isCurrent(request)) throw CancellationException("Account changed")
+        rememberApiMetadata(found)
+        return found
+    }
+
     fun localTracks(ids: List<String>) = app.catalog.localTracks(ids)
     fun localTracksForArtist(artist: Artist): List<YandexTrack> {
         val matched = app.catalog.search(artist.name).artists.filter { candidate ->

@@ -31,6 +31,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        ru.fcensor.android.player.PlaybackDiagnostics.record("ui_start")
         val token = SessionToken(this, ComponentName(this, ru.fcensor.android.player.PlaybackService::class.java))
         val future = MediaController.Builder(this, token).buildAsync()
         controllerFuture = future
@@ -42,6 +43,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        ru.fcensor.android.player.PlaybackDiagnostics.record("ui_stop")
+        FckCensorApplication.instance.equalizer.flush()
         controllerFuture?.let(MediaController::releaseFuture)
         controllerFuture = null
         controller = null

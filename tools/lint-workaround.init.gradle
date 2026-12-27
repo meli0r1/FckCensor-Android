@@ -1,0 +1,7 @@
+// Lint 32.5.3's BidiSpoofing detector can loop in K2 getAllCommentsInFile.
+// Use only together with check-source-direction.ps1; all other detectors remain enabled.
+allprojects {
+    plugins.withId('com.android.application') {
+        android.lint.disable.add('BidiSpoofing')
+    }
+}

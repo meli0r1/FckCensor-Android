@@ -18,6 +18,7 @@ import java.util.concurrent.Executors
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 class FckCensorApplication : Application() {
     val appState by lazy { ru.fcensor.android.data.AppState(this) }
+    val equalizer by lazy { ru.fcensor.android.data.EqualizerStore(this) }
     lateinit var tokenStore: TokenStore
         private set
     lateinit var musicApi: MusicApi
@@ -38,6 +39,7 @@ class FckCensorApplication : Application() {
         musicApi = MusicApi(this, tokenStore)
         catalog = ReplacementCatalog(this)
         initializeOfflineDownloads()
+        ru.fcensor.android.data.OfflineProgressMonitor.bind(this)
     }
 
     @androidx.annotation.OptIn(markerClass = [UnstableApi::class])

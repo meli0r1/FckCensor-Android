@@ -73,11 +73,7 @@ data class MusicPlaylist(val owner: String, val kind: String, val title: String,
 
     companion object {
         fun fromJson(value: JSONObject, ownerFallback: String? = null): MusicPlaylist? {
-            val owner = value.optJSONObject("owner")?.idString("uid") ?: value.idString("uid") ?: ownerFallback ?: return null
-            val kind = value.idString("kind") ?: return null
-            val cover = value.optJSONObject("cover")
-            val uri = cover?.optString("uri")?.takeIf { it.isNotBlank() } ?: cover?.optJSONArray("itemsUri")?.optString(0).orEmpty()
-            return MusicPlaylist(owner, kind, value.optString("title", "Плейлист"), coverUrl(uri), value.optInt("trackCount"))
+            return parsePlaylist(value, ownerFallback)
         }
     }
 }

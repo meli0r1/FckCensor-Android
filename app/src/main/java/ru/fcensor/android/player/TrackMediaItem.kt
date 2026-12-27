@@ -8,19 +8,27 @@ import org.json.JSONArray
 import org.json.JSONObject
 import ru.fcensor.android.data.decodeTrackCacheEntry
 import ru.fcensor.android.data.encodeTrackCacheEntry
+import ru.fcensor.android.data.downloadPresentation
 import ru.fcensor.android.model.TrackVersionChoice
 import ru.fcensor.android.model.YandexTrack
 
-data class QueuedTrack(val track: YandexTrack, val version: TrackVersionChoice = TrackVersionChoice.AUTOMATIC)
+data class QueuedTrack(val track: YandexTrack, val version: TrackVersionChoice = TrackVersionChoice.AUTOMATIC,
+    val quality: String? = null, val cacheUri: String? = null, val scope: String? = null)
 data class SavedQueue(val tracks: List<QueuedTrack>, val index: Int, val positionMs: Long)
 
+@androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
 object TrackMediaItem {
-    fun uri(item: QueuedTrack): Uri = Uri.Builder().scheme(YandexDataSource.SCHEME).authority("track")
-        .appendPath(item.track.id).appendQueryParameter("version", item.version.name.lowercase()).build()
+    fun uri(item: QueuedTrack): Uri = item.cacheUri?.let(Uri::parse) ?: Uri.Builder().scheme(YandexDataSource.SCHEME).authority("track")
+        .appendPath(item.track.id).appendQueryParameter("version", item.version.name.lowercase())
+        .apply { item.quality?.let { appendQueryParameter("quality", it) }; item.scope?.let { appendQueryParameter("scope", it) } }.build()
 
     fun create(item: QueuedTrack): MediaItem {
         val track = item.track
-        val uri = uri(item)
+        val saved = if (item.cacheUri != null) null else runCatching {
+            val state = ru.fcensor.android.FckCensorApplication.instance.appState
+            state.downloadPresentation(track, item.version).takeIf { it.saved }?.entry
+        }.getOrNull()
+        val uri = saved?.uri?.let(Uri::parse) ?: uri(item)
         val metadata = MediaMetadata.Builder()
             .setTitle(track.title)
             .setDisplayTitle(track.title)
@@ -28,7 +36,7 @@ object TrackMediaItem {
             .setAlbumTitle(track.albumTitle)
             .setArtworkUri(track.cover?.let(Uri::parse))
             .build()
-        return MediaItem.Builder().setMediaId(track.id).setUri(uri).setMediaMetadata(metadata).build()
+        return MediaItem.Builder().setMediaId(track.id).setUri(uri).setCustomCacheKey(uri.toString()).setMediaMetadata(metadata).build()
     }
 }
 
@@ -65,11 +73,14 @@ object QueueStore {
 
     internal fun encodeEntry(queued: QueuedTrack): JSONObject =
         encodeTrackCacheEntry(queued.track).put("version", queued.version.name)
+            .put("quality", queued.quality).put("cacheUri", queued.cacheUri).put("scope", queued.scope)
 
     internal fun decodeEntry(value: JSONObject): QueuedTrack? {
         val track = decodeTrackCacheEntry(value) ?: return null
         val version = runCatching { TrackVersionChoice.valueOf(value.optString("version")) }
             .getOrDefault(TrackVersionChoice.AUTOMATIC)
-        return QueuedTrack(track, version)
+        return QueuedTrack(track, version, value.optString("quality").takeIf { it.isNotBlank() && it != "null" },
+            value.optString("cacheUri").takeIf { it.startsWith("fcktrack://") },
+            value.optString("scope").takeIf { it.isNotBlank() && it != "null" })
     }
 }

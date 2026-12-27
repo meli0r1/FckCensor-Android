@@ -38,6 +38,18 @@ internal class CrossfadePlayer(
                                   val shuffle: List<Int>, val shuffled: Boolean, val repeat: Int)
 
     private val activeListener = object : Player.Listener {
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            PlaybackDiagnostics.record("focus_suppression", active)
+        }
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            PlaybackDiagnostics.record("play_intent_reason_$reason", active)
+        }
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            PlaybackDiagnostics.record("player_state", active)
+        }
+        override fun onPlayerError(error: PlaybackException) {
+            PlaybackDiagnostics.record("player_error_code_${error.errorCode}", active)
+        }
         override fun onEvents(player: Player, events: Player.Events) {
             if (released) return
             if (outgoing != null && (!active.playWhenReady || active.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
@@ -182,17 +194,30 @@ internal class CrossfadePlayer(
 
     private fun beforeCommand() { automaticTarget = null; finishBlend() }
 
+    /** A user command may retry native focus. Internal prepare/auto-next never calls this. */
+    private fun retryFocusForUserCommand() {
+        if (active.playWhenReady && active.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+            PlaybackDiagnostics.record("explicit_focus_retry", active)
+            // ExoPlayer is the sole focus owner; it checks the actual AudioManager result.
+            active.play()
+        }
+    }
+
     override fun getState(): State = super.getState().buildUpon().setVolume(baseVolume).build()
     override fun handleSetVolume(volume: Float, volumeOperation: Int): ListenableFuture<*> {
         baseVolume = volume.coerceIn(0f, 1f); applyVolumes()
         return Futures.immediateVoidFuture()
     }
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+        PlaybackDiagnostics.record(if (playWhenReady) "explicit_play" else "pause", active)
         if (!playWhenReady) beforeCommand()
         return super.handleSetPlayWhenReady(playWhenReady)
     }
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
-        beforeCommand(); return super.handleSeek(mediaItemIndex, positionMs, seekCommand)
+        beforeCommand()
+        val result = super.handleSeek(mediaItemIndex, positionMs, seekCommand)
+        retryFocusForUserCommand()
+        return result
     }
     override fun handleSetMediaItems(items: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<*> {
         beforeCommand(); return super.handleSetMediaItems(items, startIndex, startPositionMs)

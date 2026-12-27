@@ -47,11 +47,13 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,6 +77,7 @@ import ru.fcensor.android.data.AppState
 import ru.fcensor.android.lyrics.LyricsDocument
 import ru.fcensor.android.lyrics.LyricsLine
 import ru.fcensor.android.lyrics.LyricsService
+import ru.fcensor.android.player.PlaybackDiagnostics
 import ru.fcensor.android.model.*
 import kotlin.math.roundToInt
 import java.util.UUID
@@ -167,6 +170,7 @@ private fun MusicContent(controller: MediaController) {
         if (expanded) expanded = false else closePage()
     }
 
+    CompositionLocalProvider(LocalReducedMotion provides presentation.reduceMotion) {
     Box(Modifier.fillMaxSize().onGloballyPositioned { presentation.rootBounds = it.boundsInRoot() }) {
         Scaffold(modifier = Modifier.blockCoveredPlayerInput(fullPresentationVisible)
             .then(if (fullPresentationVisible) Modifier.clearAndSetSemantics { } else Modifier), containerColor = Screen, bottomBar = {
@@ -190,7 +194,9 @@ private fun MusicContent(controller: MediaController) {
                         }
                     } else browserState.SaveableStateProvider("tab:$tab") {
                         when (tab) {
-                            0 -> WaveScreen(state, controller, playback.showPause && state.waveStation != null, onSettings = { showSettings = true }, onOpenArtist = { openArtist(it) })
+                            0 -> WaveScreen(state, controller, playback.showPause && state.waveStation != null,
+                                visualsEnabled = !fullPresentationVisible && !showSettings && !showQueue,
+                                onSettings = { showSettings = true }, onOpenArtist = { openArtist(it) })
                             1 -> CollectionScreen(state, controller, onOpenArtist = { openArtist(it) })
                             else -> SearchScreen(state, controller, query, { query = it }, onOpenArtist = { openArtist(it) })
                         }
@@ -230,6 +236,7 @@ private fun MusicContent(controller: MediaController) {
         AlertDialog(onDismissRequest = { state.message = null }, title = { Text("F_ckCensor") }, text = { Text(message) },
             confirmButton = { TextButton(onClick = { state.message = null }) { Text("Понятно") } })
     }
+    }
 }
 
 @Composable
@@ -244,15 +251,16 @@ private fun Header(title: String, onQueue: () -> Unit, onSettings: () -> Unit) {
 }
 
 @Composable
-private fun WaveScreen(state: AppState, controller: MediaController, wavePlaying: Boolean, onSettings: () -> Unit, onOpenArtist: (Artist) -> Unit) {
+private fun WaveScreen(state: AppState, controller: MediaController, wavePlaying: Boolean, visualsEnabled: Boolean, onSettings: () -> Unit, onOpenArtist: (Artist) -> Unit) {
     val scope = rememberCoroutineScope()
     var mood by remember { mutableStateOf("all") }
     val moodOptions = listOf("all" to "Любое", "active" to "Бодрое", "fun" to "Весёлое", "calm" to "Спокойное", "sad" to "Грустное")
     val activities = remember(state.stations) {
         state.stations.filter(WaveStation::isActivity).distinctBy { it.title.trim().lowercase().replace(Regex("\\s+"), " ") }
     }
+    RefreshablePage(onRefresh = { state.refreshMain() }) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-        WaveHero(state.waveStation?.title ?: "Моя волна", wavePlaying, state.loading, onPlay = { scope.launch {
+        WaveHero(state.waveStation?.title ?: "Моя волна", wavePlaying, state.loading, visualsEnabled = visualsEnabled && state.message == null, onPlay = { scope.launch {
                     if (!state.connected) onSettings()
                     else if (state.waveStation != null && controller.currentMediaItem != null) togglePlayback(controller)
                     else {
@@ -260,6 +268,7 @@ private fun WaveScreen(state: AppState, controller: MediaController, wavePlaying
                         state.startWave(WaveStation.personal, controller)
                     }
                 } })
+        state.stationsNotice?.let { notice -> RefreshNotice(notice) { scope.launch { state.refreshMain() } } }
 
         Text("Под настроение", fontSize = 22.sp, fontWeight = FontWeight.Bold)
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -315,6 +324,7 @@ private fun WaveScreen(state: AppState, controller: MediaController, wavePlaying
         }
         Text("Замены проверяются автоматически. Оригинальная версия доступна в меню трека.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 18.dp))
     }
+    }
 }
 
 @Composable
@@ -323,17 +333,30 @@ private fun CollectionScreen(state: AppState, controller: MediaController, onOpe
     var showHistory by remember { mutableStateOf(false) }
     var showDownloads by remember { mutableStateOf(false) }
     val tracks = if (showHistory) state.history() else state.liked
+    RefreshablePage(onRefresh = { if (showDownloads) state.refreshDownloads() else state.refreshCollection() }) {
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(selected = !showHistory && !showDownloads, onClick = { showHistory = false; showDownloads = false }, label = { Text("Мне нравится") })
             FilterChip(selected = showHistory, onClick = { showHistory = true; showDownloads = false }, label = { Text("История") })
             FilterChip(selected = showDownloads, onClick = { showDownloads = true; showHistory = false }, label = { Text("Загрузки") })
         }
+        if (!showDownloads && tracks.isNotEmpty()) BatchDownloadButton(state, tracks, Modifier.padding(horizontal = 18.dp), title = "Скачать песни")
+        if (!showDownloads && !showHistory) {
+            listOfNotNull(state.accountNotice, state.likesNotice, state.playlistNotice, state.cacheNotice).distinct().forEach { notice ->
+                RefreshNotice(notice, Modifier.padding(horizontal = 18.dp)) { scope.launch { state.refreshCollection() } }
+            }
+            if (state.playlistsLoading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 18.dp), color = Accent)
+        }
         when {
             showDownloads -> OfflineDownloadsScreen(state, controller)
-            !state.connected && !showHistory -> EmptyState(Icons.Default.AccountCircle, "Подключи аккаунт", "После подключения здесь появятся лайки и плейлисты.")
-            tracks.isEmpty() && (showHistory || state.playlists.isEmpty()) -> EmptyState(if (showHistory) Icons.Default.History else Icons.Default.FavoriteBorder,
-                if (showHistory) "История пока пуста" else "Пока нет треков", "Найди песню или включи волну.")
+            !state.connected && !showHistory -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                EmptyState(Icons.Default.AccountCircle, "Подключи аккаунт", "После подключения здесь появятся лайки и плейлисты.")
+            }
+            tracks.isEmpty() && (showHistory || state.playlists.isEmpty()) -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                if (!showHistory && state.playlistsLoading) Text("Загружаем коллекцию…", Modifier.padding(24.dp), color = Muted)
+                else EmptyState(if (showHistory) Icons.Default.History else Icons.Default.FavoriteBorder,
+                    if (showHistory) "История пока пуста" else "Пока нет треков", "Найди песню или включи волну.")
+            }
             else -> LazyColumn(contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 20.dp)) {
                 items(tracks, key = { (if (showHistory) "history-" else "like-") + it.id }) { track ->
                     TrackRow(state, track, onClick = { state.startQueue(tracks, tracks.indexOf(track), controller) }, onArtist = onOpenArtist)
@@ -348,12 +371,13 @@ private fun CollectionScreen(state: AppState, controller: MediaController, onOpe
                             }
                         }.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                             Artwork(playlist.cover, Modifier.size(54.dp).clip(RoundedCornerShape(12.dp)))
-                            Spacer(Modifier.width(12.dp)); Column { Text(playlist.title, maxLines = 1, overflow = TextOverflow.Ellipsis); Text("${playlist.count} треков", color = Muted, fontSize = 12.sp) }
+                            Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)) { Text(playlist.title, maxLines = 1, overflow = TextOverflow.Ellipsis); Text("${playlist.count} треков", color = Muted, fontSize = 12.sp) }
                         }
                     }
                 }
             }
         }
+    }
     }
 }
 
@@ -523,6 +547,7 @@ internal fun TrackRow(state: AppState, track: YandexTrack, onClick: () -> Unit, 
         }
         if (!track.isLocal && replacement != null) Icon(Icons.Default.AutoAwesome, "Без цензуры", tint = Accent, modifier = Modifier.size(15.dp))
         if (track.id in state.disliked) Icon(Icons.Default.ThumbDown, null, tint = Muted, modifier = Modifier.size(16.dp))
+        TrackDownloadButton(state, track)
         IconButton(onClick = { scope.launch { state.toggleReaction(track, false) } }) {
             Icon(if (liked) Icons.Default.Favorite else Icons.Default.FavoriteBorder, "Нравится", tint = if (liked) Accent else Muted)
         }
@@ -617,6 +642,7 @@ private fun FullPlayer(state: AppState, controller: MediaController, track: Yand
     var showActions by remember { mutableStateOf(false) }
     var showLyrics by remember(track.id) { mutableStateOf(false) }
     var showReport by remember(track.id) { mutableStateOf(false) }
+    var showEqualizer by remember { mutableStateOf(false) }
     val index = playback.currentKey?.index ?: -1
     val choice = state.versionFor(track.id)
     val duration = (playback.durationMs.takeIf { it > 0 } ?: track.durationMs ?: 0).coerceAtLeast(0)
@@ -711,7 +737,8 @@ private fun FullPlayer(state: AppState, controller: MediaController, track: Yand
                 }
                 IconButton(onClick = onQueue) { Icon(Icons.AutoMirrored.Filled.QueueMusic, "Очередь", tint = Muted) }
                 IconButton(onClick = { state.updateSleepDeadline(System.currentTimeMillis() + 30 * 60 * 1000L) }) { Icon(Icons.Default.Timer, "Таймер сна", tint = if (state.sleepDeadline > 0) Accent else Muted) }
-                IconButton(onClick = { onDownload(track) }) { Icon(Icons.Default.Download, "Скачать для офлайн-прослушивания", tint = Muted) }
+                TrackDownloadButton(state, track, onStart = { onDownload(track) })
+                IconButton(onClick = { showEqualizer = true }) { Icon(Icons.Default.Equalizer, "Эквалайзер", tint = Muted) }
             }
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.Center) {
             TextButton(onClick = {
@@ -738,6 +765,7 @@ private fun FullPlayer(state: AppState, controller: MediaController, track: Yand
                 }
             }
             TextButton(onClick = { onArtist(track); showActions = false }) { Text("Страница исполнителя") }
+            TextButton(onClick = { showEqualizer = true; showActions = false }) { Text("Эквалайзер") }
             TextButton(onClick = { state.enqueueNext(track, controller); showActions = false }) { Text("Воспроизвести следующим") }
             TextButton(onClick = { state.enqueueLast(track, controller); showActions = false }) { Text("Добавить в конец очереди") }
             TextButton(onClick = { showActions = false; showReport = true }) {
@@ -749,6 +777,7 @@ private fun FullPlayer(state: AppState, controller: MediaController, track: Yand
         CensorshipReportDialog(state, track, wrongReplacement) { showReport = false }
     }
     if (showLyrics) LyricsSheet(state, controller, track, playback.positionMs, onDismiss = { showLyrics = false })
+    if (showEqualizer) EqualizerEditorSheet(track, onDismiss = { showEqualizer = false })
 }
 
 @Composable
@@ -874,6 +903,9 @@ private fun LyricsSheet(state: AppState, controller: MediaController, track: Yan
 private fun SettingsDialog(state: AppState, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
     var token by remember { mutableStateOf("") }
+    var showEqualizer by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Аккаунт и настройки") }, text = {
         Column(Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (state.connected) {
@@ -890,6 +922,7 @@ private fun SettingsDialog(state: AppState, onDismiss: () -> Unit) {
             }
             HorizontalDivider()
             Text("Качество звука", fontWeight = FontWeight.SemiBold)
+            TextButton(onClick = { showEqualizer = true }) { Icon(Icons.Default.Equalizer, null); Spacer(Modifier.width(6.dp)); Text("Эквалайзер") }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf("automatic" to "Авто", "economy" to "Экономия", "high" to "Высокое").forEach { (value, title) ->
                     FilterChip(selected = state.audioQuality == value, onClick = { state.setQuality(value) }, label = { Text(title) })
@@ -903,8 +936,13 @@ private fun SettingsDialog(state: AppState, onDismiss: () -> Unit) {
             Text("База замен: ${state.catalogCount} треков", color = Muted, fontSize = 12.sp)
             TextButton(onClick = { scope.launch { state.refreshCatalog(true) } }) { Icon(Icons.Default.Refresh, null); Spacer(Modifier.width(6.dp)); Text("Обновить базу замен") }
             state.catalogNotice?.let { Text(it, color = Muted, fontSize = 12.sp) }
+            TextButton(onClick = {
+                clipboard.setText(AnnotatedString(PlaybackDiagnostics.snapshotText()))
+                android.widget.Toast.makeText(context, "Диагностика скопирована", android.widget.Toast.LENGTH_SHORT).show()
+            }) { Icon(Icons.Default.ContentCopy, null); Spacer(Modifier.width(6.dp)); Text("Скопировать диагностику") }
         }
     }, confirmButton = { TextButton(onClick = onDismiss) { Text("Готово") } })
+    if (showEqualizer) EqualizerEditorSheet(onDismiss = { showEqualizer = false })
 }
 
 @Composable

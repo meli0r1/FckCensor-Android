@@ -26,21 +26,10 @@ import kotlin.math.sin
 
 /** Uses the same palette, waveform and hierarchy as the iPhone wave card. */
 @Composable
-internal fun WaveHero(title: String, playing: Boolean, busy: Boolean, onPlay: () -> Unit) {
+internal fun WaveHero(title: String, playing: Boolean, busy: Boolean, visualsEnabled: Boolean = true, onPlay: () -> Unit) {
     Box(Modifier.fillMaxWidth().height(330.dp).clip(RoundedCornerShape(28.dp))
         .background(Brush.linearGradient(listOf(Color(0xFF291242), Color(0xFF140F26), Color.Black)))) {
-        Canvas(Modifier.fillMaxSize().padding(bottom = 35.dp)) {
-            val brush = Brush.linearGradient(listOf(Color(0x776E3DB0), Color(0xFFE8459D), Accent, Color(0x99FF983E)))
-            for (line in 0..6) {
-                val path = Path()
-                for (step in 0..70) {
-                    val x = size.width * step / 70f
-                    val y = size.height * .45f + sin(step / 70.0 * Math.PI * 2 + line * .36).toFloat() * (42 + line * 8).dp.toPx()
-                    if (step == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                }
-                drawPath(path, brush, style = Stroke(if (line == 3) 4.dp.toPx() else 1.5.dp.toPx()))
-            }
-        }
+        WavePcmArtwork(playing, visualsEnabled, Modifier.fillMaxSize().padding(bottom = 35.dp))
         Column(Modifier.fillMaxSize().padding(22.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Icon(Icons.Default.AutoAwesome, null, tint = Color.White, modifier = Modifier.size(15.dp))

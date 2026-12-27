@@ -11,7 +11,7 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 class StreamResolver(private val app: FckCensorApplication = FckCensorApplication.instance) {
-    fun candidates(trackId: String, version: String?): List<Uri> {
+    fun candidates(trackId: String, version: String?, quality: String? = null): List<Uri> {
         if (trackId.isBlank() || !trackId.all(Char::isDigit)) throw ApiException("Некорректный ID трека Яндекса.")
         val replacement = app.catalog.find(trackId)
         if (version == "replacement" && replacement == null) throw ApiException("Для этого трека нет доступной замены.")
@@ -20,8 +20,8 @@ class StreamResolver(private val app: FckCensorApplication = FckCensorApplicatio
         val token = app.tokenStore.read() ?: throw ApiException("Подключите аккаунт Яндекс Музыки.")
         val messages = mutableListOf<String>()
         val urls = mutableListOf<Uri>()
-        try { urls += modern(trackId, token) } catch (error: Exception) { messages += safeMessage(error) }
-        try { urls += legacy(trackId, token) } catch (error: Exception) {
+        try { urls += modern(trackId, token, quality) } catch (error: Exception) { messages += safeMessage(error) }
+        try { urls += legacy(trackId, token, quality) } catch (error: Exception) {
             if (error is ApiException && error.status == 401) throw error
             messages += safeMessage(error)
         }
@@ -30,9 +30,9 @@ class StreamResolver(private val app: FckCensorApplication = FckCensorApplicatio
         throw ApiException(messages.firstOrNull() ?: "Не удалось получить аудиофайл Яндекса.")
     }
 
-    private fun modern(id: String, token: String): List<Uri> {
+    private fun modern(id: String, token: String, requestedQuality: String?): List<Uri> {
         val timestamp = (System.currentTimeMillis() / 1000L).toString()
-        val quality = resolvedQuality()
+        val quality = requestedQuality?.takeIf { it == "hq" || it == "nq" } ?: resolvedQuality()
         val message = timestamp + id + quality + "mp3raw"
         val key = SecretKeySpec("kzqU4XhfCaY6B6JTHODeq5".toByteArray(Charsets.UTF_8), "HmacSHA256")
         val mac = Mac.getInstance("HmacSHA256").apply { init(key) }
@@ -54,13 +54,13 @@ class StreamResolver(private val app: FckCensorApplication = FckCensorApplicatio
         return found
     }
 
-    private fun legacy(id: String, token: String): List<Uri> {
+    private fun legacy(id: String, token: String, requestedQuality: String?): List<Uri> {
         val response = app.musicApi.rawApi("tracks/$id/download-info", token = token)
         val variants = response.optJSONArray("result") ?: throw ApiException("Яндекс не прислал список аудиоверсий.")
         val ordered = (0 until variants.length()).mapNotNull(variants::optJSONObject)
             .filter { it.optString("codec") == "mp3" && !it.optBoolean("preview") }
             .sortedWith(compareByDescending<org.json.JSONObject> { it.optInt("bitrateInKbps") > 0 }
-                .thenBy { if (resolvedQuality() == "hq") -it.optInt("bitrateInKbps") else it.optInt("bitrateInKbps") })
+                .thenBy { if ((requestedQuality ?: resolvedQuality()) == "hq") -it.optInt("bitrateInKbps") else it.optInt("bitrateInKbps") })
         val urls = mutableListOf<Uri>()
         for (variant in ordered.take(2)) {
             val address = https(variant.optString("downloadInfoUrl")) ?: continue

@@ -6,6 +6,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -14,8 +16,6 @@ import org.json.JSONObject
 import ru.fcensor.android.model.*
 import ru.fcensor.android.model.coverUrl
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 
 internal data class ParsedCatalog(
     val tracks: Map<String, ReplacementTrack>,
@@ -32,7 +32,7 @@ class ReplacementCatalog(context: Context) {
     @Volatile private var state = CatalogState(sourceSnapshot, CatalogSearchIndex(emptyList(), emptyList()))
     private val refreshLock = Mutex()
     private val cachedLoad = CoroutineScope(SupervisorJob() + Dispatchers.IO).async<Unit> {
-        if (file.isFile) runCatching { publish(parseSnapshot(file.readBytes())) }
+        runCatching { AtomicFile(file).openRead().use { publish(parseSnapshot(it.readBytes())) } }
     }
     private val tracks get() = state.parsed.tracks
     private val albums get() = state.parsed.albums
@@ -106,35 +106,26 @@ class ReplacementCatalog(context: Context) {
     suspend fun refresh(force: Boolean = false): Int = withContext(Dispatchers.IO) {
         awaitLoaded()
         refreshLock.withLock {
-        if (!force && System.currentTimeMillis() - lastUpdated < 10 * 60 * 1000 && tracks.isNotEmpty()) return@withContext tracks.size
-        val connection = URL(SOURCE).openConnection() as HttpURLConnection
-        connection.connectTimeout = 10_000
-        connection.readTimeout = 15_000
-        connection.setRequestProperty("User-Agent", "F_ckCensor-Android")
-        try {
-        val response = connection.responseCode
-        if (response != 200) throw ApiException("База замен не обновилась (HTTP $response). Сохранённая база остаётся доступной.")
-        val bytes = connection.inputStream.use { input ->
-            val output = java.io.ByteArrayOutputStream()
-            val buffer = ByteArray(16 * 1024)
-            var total = 0
-            while (true) {
-                val count = input.read(buffer)
-                if (count < 0) break
-                total += count
-                require(total <= 64 * 1024 * 1024) { "Файл базы замен слишком большой." }
-                output.write(buffer, 0, count)
+            if (!force && System.currentTimeMillis() - lastUpdated < 10 * 60 * 1000 && tracks.isNotEmpty()) return@withLock tracks.size
+            val request = catalogRefreshRequest(SOURCE, java.util.UUID.randomUUID().toString())
+            val bytes = fetchCatalog(request)
+            currentCoroutineContext().ensureActive()
+            val parsed = parseSnapshot(bytes)
+            currentCoroutineContext().ensureActive()
+            val atomic = AtomicFile(file)
+            val output = atomic.startWrite()
+            try {
+                output.write(bytes)
+                atomic.finishWrite(output)
+            } catch (error: Exception) {
+                atomic.failWrite(output)
+                throw error
             }
-            output.toByteArray()
-        }
-        val parsed = parseSnapshot(bytes)
-        file.parentFile?.mkdirs()
-        file.writeBytes(bytes)
-        publish(parsed)
-        if (metadataFile.baseFile.isFile || metadataById.isNotEmpty()) writeMetadataCache(metadataById, parsed.tracks.keys)
-        lastUpdated = System.currentTimeMillis()
-        parsed.tracks.size
-        } finally { connection.disconnect() }
+            currentCoroutineContext().ensureActive()
+            publish(parsed)
+            if (metadataFile.baseFile.isFile || metadataById.isNotEmpty()) writeMetadataCache(metadataById, parsed.tracks.keys)
+            lastUpdated = System.currentTimeMillis()
+            parsed.tracks.size
         }
     }
 

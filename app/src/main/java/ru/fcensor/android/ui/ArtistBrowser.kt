@@ -159,6 +159,8 @@ internal fun ArtistBrowserScreen(
                         Artwork(cover, Modifier.size(230.dp).clip(RoundedCornerShape(18.dp)), artistPlaceholder = true)
                     }
                     Text(name, color = Color.White, fontSize = 34.sp, lineHeight = 40.sp, fontWeight = FontWeight.Bold)
+                    if (localTracks.isNotEmpty() || popularTracks.isNotEmpty()) BatchDownloadButton(state,
+                        (localTracks + popularTracks).distinctBy(YandexTrack::id), title = "Скачать доступные песни")
                     if (remoteId != null && state.connected) {
                         Button(
                             onClick = {
@@ -336,6 +338,7 @@ internal fun AlbumBrowserScreen(
                             Spacer(Modifier.width(8.dp))
                             Text("Слушать альбом", fontWeight = FontWeight.SemiBold)
                         }
+                        BatchDownloadButton(state, queue, title = "Скачать альбом")
                     }
                 }
             }

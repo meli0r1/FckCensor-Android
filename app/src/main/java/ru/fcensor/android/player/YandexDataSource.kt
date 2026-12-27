@@ -38,7 +38,7 @@ class YandexDataSource(
         val version = dataSpec.uri.getQueryParameter("version")
         val addresses = try { runBlocking(Dispatchers.IO) {
             ru.fcensor.android.FckCensorApplication.instance.catalog.awaitLoaded()
-            resolver.candidates(id, version)
+            resolver.candidates(id, version, dataSpec.uri.getQueryParameter("quality"))
         } }
         catch (error: Exception) { throw IOException(error.message ?: "Не удалось получить поток аудио.", error) }
 

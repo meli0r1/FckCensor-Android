@@ -27,10 +27,13 @@ class OfflineDownloadService : DownloadService(NOTIFICATION_ID, 1_000L) {
 
     override fun getForegroundNotification(downloads: MutableList<Download>, notMetRequirements: Int): Notification {
         val active = downloads.filter { it.state == Download.STATE_DOWNLOADING }
-        val percent = active.map { it.percentDownloaded.takeIf { value -> value >= 0 } ?: 0f }.average().toInt().coerceIn(0, 100)
+        val known = active.isNotEmpty() && active.all { it.contentLength > 0 && it.percentDownloaded >= 0 }
+        val percent = if (known) active.map { it.percentDownloaded }.average().toInt().coerceIn(0, 100) else 0
         val text = when {
             notMetRequirements != 0 -> "Ожидает подходящей сети"
             active.isEmpty() -> "Загрузка аудио"
+            !known -> "Загрузка · размер пока неизвестен"
+            percent == 100 -> "Сохранение аудио"
             active.size == 1 -> "Загрузка · $percent%"
             else -> "Загружается треков: ${active.size}"
         }
@@ -40,7 +43,7 @@ class OfflineDownloadService : DownloadService(NOTIFICATION_ID, 1_000L) {
             .setContentText(text)
             .setOnlyAlertOnce(true)
             .setOngoing(active.isNotEmpty())
-            .setProgress(100, percent, active.isEmpty() && notMetRequirements == 0)
+            .setProgress(100, percent, !known && notMetRequirements == 0)
             .build()
     }
 

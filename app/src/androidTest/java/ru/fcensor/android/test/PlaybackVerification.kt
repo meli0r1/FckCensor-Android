@@ -16,6 +16,10 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import ru.fcensor.android.player.dsp.EqualizerAudioProcessor
 import androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
@@ -33,7 +37,9 @@ import java.util.concurrent.TimeUnit
 
 /** Runs with `am instrument -w`, without a test framework, credentials or network fixtures. */
 @Media3OptIn(markerClass = [UnstableApi::class])
-class PlaybackVerification : Instrumentation() {
+class PlaybackVerification : WaveVisualVerification() {
+    private var waveMode = false
+    private var offlineMode = false
     private lateinit var first: ExoPlayer
     private lateinit var second: ExoPlayer
     private lateinit var player: CrossfadePlayer
@@ -46,21 +52,28 @@ class PlaybackVerification : Instrumentation() {
     private val failures = mutableListOf<String>()
     private val fixtureFiles = mutableListOf<File>()
     private var fixtureDirectory: File? = null
+    private val processors = listOf(EqualizerAudioProcessor(), EqualizerAudioProcessor())
+    private var host: Activity? = null
 
     override fun onCreate(arguments: Bundle?) {
+        waveMode = arguments?.getString("mode") == "wave"
+        offlineMode = arguments?.getString("mode") == "offline"
         super.onCreate(arguments)
-        start()
     }
 
     override fun onStart() {
-        super.onStart()
+        if (waveMode) { super.onStart(); return }
+        if (offlineMode) { Thread({ OfflineVerification(this).run() }, "offline-verification").start(); return }
         Thread({ verify() }, "silent-playback-verification").start()
     }
 
     private fun verify() {
         val started = SystemClock.elapsedRealtime()
-        deadline = started + 45_000
+        deadline = started + 90_000
         try {
+            // Android 15+ focus requires a top activity or media foreground service.
+            host = startActivitySync(android.content.Intent(targetContext, ru.fcensor.android.MainActivity::class.java)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
             val directory = File(targetContext.cacheDir, "playback-verification-$started")
             check(directory.mkdir()) { "Cannot create private fixture directory" }
             fixtureDirectory = directory
@@ -83,9 +96,15 @@ class PlaybackVerification : Instrumentation() {
                     true
                 }
                 check(markerChecks)
-                boundedSleep(300)
+                // AudioTrack timestamps can settle late after the second sink starts on emulators.
+                // Require both real clocks to advance while they are still overlapping.
+                await("both native clocks advance during overlap", 1_200) {
+                    val after = nativePositions()
+                    first.isPlaying && second.isPlaying && after.first - before.first >= 100 && after.second - before.second >= 100
+                }
                 main {
                     check(first.isPlaying && second.isPlaying) { "Real overlap disappeared before either tail ended" }
+                    check(processors.all { it.processedBlocks > 0 && it.processedFrames > 0 }) { "PCM processor was bypassed" }
                     val after = nativePositions()
                     check(after.first - before.first >= 100 && after.second - before.second >= 100) {
                         "Both native positions must advance during overlap: $before -> $after"
@@ -158,6 +177,59 @@ class PlaybackVerification : Instrumentation() {
                 }
             }
 
+            runCase("recording focus resumes the same item and freezes position") {
+                reset(eightSecondTracks.take(2), 1_000, CrossfadeSettings(0, false, 0))
+                await("playing before recording", 3_000) { player.isPlaying }
+                withOtherFocus(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) { manager, owner ->
+                    await("transient suppression", 3_000) { !player.isPlaying && player.playWhenReady }
+                    val frozen = main { player.currentMediaItemIndex to player.currentPosition }
+                    boundedSleep(350)
+                    main { check(player.currentMediaItemIndex == frozen.first && kotlin.math.abs(player.currentPosition - frozen.second) < 150) }
+                    @Suppress("DEPRECATION") main { manager.abandonAudioFocus(owner) }
+                    await("resume after recording", 3_000) { player.isPlaying && player.currentMediaItemIndex == frozen.first }
+                }
+            }
+            runCase("manual pause during recording cancels automatic resume") {
+                reset(eightSecondTracks.take(2), 1_000, CrossfadeSettings(0, false, 0))
+                await("playing before manual pause", 3_000) { player.isPlaying }
+                withOtherFocus(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) { manager, owner ->
+                    await("suppressed before pause", 3_000) { !player.isPlaying }
+                    main { controller.pause() }
+                    @Suppress("DEPRECATION") main { manager.abandonAudioFocus(owner) }
+                    boundedSleep(400)
+                    main { check(!player.playWhenReady && !player.isPlaying) }
+                }
+            }
+            runCase("initial pause survives recording and late focus gain") {
+                reset(eightSecondTracks.take(2), 1_000, CrossfadeSettings(0, false, 0))
+                main { controller.pause() }
+                withOtherFocus(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) { manager, owner ->
+                    @Suppress("DEPRECATION") main { manager.abandonAudioFocus(owner) }
+                    boundedSleep(300)
+                    main { check(!player.playWhenReady && !player.isPlaying) }
+                }
+            }
+            runCase("explicit play recovers after permanent focus loss without gain callback") {
+                reset(eightSecondTracks.take(2), 1_000, CrossfadeSettings(0, false, 0))
+                await("playing before permanent loss", 3_000) { player.isPlaying }
+                withOtherFocus(AudioManager.AUDIOFOCUS_GAIN) { _, _ ->
+                    await("permanent focus stopped", 3_000) { !player.playWhenReady && !player.isPlaying }
+                    main { controller.play() }
+                    await("explicit retry plays", 3_000) { player.isPlaying }
+                }
+            }
+            runCase("explicit next retries native focus, late callback retains selected item") {
+                reset(eightSecondTracks.take(2), 1_000, CrossfadeSettings(0, false, 0))
+                await("playing before next", 3_000) { player.isPlaying }
+                withOtherFocus(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) { manager, owner ->
+                    await("suppressed before next", 3_000) { !player.isPlaying && player.playWhenReady }
+                    main { controller.seekToNextMediaItem() }
+                    await("explicit next plays", 3_000) { player.isPlaying && player.currentMediaItemIndex == 1 }
+                    @Suppress("DEPRECATION") main { manager.abandonAudioFocus(owner) }
+                    boundedSleep(250)
+                    main { check(player.currentMediaItemIndex == 1) }
+                }
+            }
             runCase("shuffle preloads and transitions to the real neighbor") {
                 reset(eightSecondTracks, startMs = 0)
                 main { controller.shuffleModeEnabled = true }
@@ -219,6 +291,7 @@ class PlaybackVerification : Instrumentation() {
                         if (::second.isInitialized) second.release()
                     }
                     if (::playerScope.isInitialized) playerScope.cancel()
+                    host?.finish()
                 }
             } catch (error: Throwable) { failures += "cleanup: ${describe(error)}" }
             fixtureFiles.forEach { file -> if (file.exists() && !file.delete()) failures += "fixture cleanup failed" }
@@ -240,7 +313,15 @@ class PlaybackVerification : Instrumentation() {
     private fun createPlayers() {
         main {
             playerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-            fun nativePlayer() = ExoPlayer.Builder(targetContext)
+            var engineIndex = 0
+            fun nativePlayer(): ExoPlayer {
+                val processor = processors[engineIndex++]
+                val renderers = object : DefaultRenderersFactory(targetContext) {
+                    override fun buildAudioSink(context: Context, enableFloatOutput: Boolean,
+                        enableAudioTrackPlaybackParams: Boolean): AudioSink = DefaultAudioSink.Builder(context)
+                        .setAudioProcessors(arrayOf(processor)).setEnableFloatOutput(false).build()
+                }
+                return ExoPlayer.Builder(targetContext, renderers)
                 .setLooper(Looper.getMainLooper())
                 .setWakeMode(C.WAKE_MODE_LOCAL)
                 .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(1_000, 4_000, 200, 500).build())
@@ -249,13 +330,25 @@ class PlaybackVerification : Instrumentation() {
                     repeatMode = Player.REPEAT_MODE_OFF
                     setAudioAttributes(AudioAttributes.DEFAULT, false)
                 }
+            }
             first = nativePlayer()
             second = nativePlayer()
+            first.setAudioAttributes(AudioAttributes.DEFAULT, true)
             player = CrossfadePlayer(first, second, playerScope) { config }
             session = MediaSession.Builder(targetContext, player).setId("silent-verification-${SystemClock.elapsedRealtime()}").build()
         }
         val future = main { MediaController.Builder(targetContext, session.token).setApplicationLooper(Looper.getMainLooper()).buildAsync() }
         controller = future.get(8, TimeUnit.SECONDS)
+    }
+
+    private fun withOtherFocus(gain: Int, block: (AudioManager, AudioManager.OnAudioFocusChangeListener) -> Unit) {
+        val manager = targetContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val owner = AudioManager.OnAudioFocusChangeListener { }
+        @Suppress("DEPRECATION")
+        val granted = main { manager.requestAudioFocus(owner, AudioManager.STREAM_MUSIC, gain) }
+        check(granted == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { "Fixture focus was denied" }
+        try { block(manager, owner) }
+        finally { @Suppress("DEPRECATION") main { manager.abandonAudioFocus(owner) } }
     }
 
     private fun reset(items: List<MediaItem>, startMs: Long, settings: CrossfadeSettings = CrossfadeSettings(3, false, 0)) {

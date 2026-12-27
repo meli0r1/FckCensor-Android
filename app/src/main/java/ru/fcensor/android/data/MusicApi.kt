@@ -20,8 +20,9 @@ data class AccountSnapshot(val uid: String, val liked: List<YandexTrack>)
 data class WaveBatch(val tracks: List<YandexTrack>, val batchId: String)
 class ApiException(message: String, val status: Int? = null) : Exception(message)
 
-class MusicApi(context: Context, private val tokenStore: TokenStore,
-               private val transport: HttpTransport = UrlConnectionTransport()) {
+class MusicApi internal constructor(private val readToken: () -> String?, private val transport: HttpTransport) {
+    constructor(context: Context, tokenStore: TokenStore, transport: HttpTransport = UrlConnectionTransport()) :
+        this(tokenStore::read, transport)
     private val base = "https://api.music.yandex.net"
 
     fun search(text: String): MusicSearchResult {
@@ -31,13 +32,13 @@ class MusicApi(context: Context, private val tokenStore: TokenStore,
         return parseSearchResult(result)
     }
 
-    suspend fun searchAsync(text: String): MusicSearchResult {
+    suspend fun searchAsync(text: String, token: String? = null): MusicSearchResult {
         if (text.isBlank()) return MusicSearchResult(emptyList(), emptyList())
-        val token = withContext(Dispatchers.IO) { savedToken() }
+        val effectiveToken = token ?: withContext(Dispatchers.IO) { savedToken() }
         val address = apiUrl("search", listOf("text" to text.trim(), "type" to "all", "page" to "0",
             "nocorrect" to "False", "playlist-in-best" to "True"))
         val response = try {
-            transport.executeAsync(address, headers = mapOf("Authorization" to "OAuth $token", "Accept-Language" to "ru",
+            transport.executeAsync(address, headers = mapOf("Authorization" to "OAuth $effectiveToken", "Accept-Language" to "ru",
                 "User-Agent" to "F_ckCensor-Android/0.1.0"), timeoutMs = 6_000)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { throw networkError(error) }
@@ -57,32 +58,53 @@ class MusicApi(context: Context, private val tokenStore: TokenStore,
 
     fun account(token: String? = null): AccountSnapshot {
         val effectiveToken = token ?: savedToken()
-        val status = data("account/status", token = effectiveToken)
-        val account = status.optJSONObject("account") ?: throw malformed()
-        val uid = account.idString("uid")?.takeIf { it.all(Char::isDigit) } ?: throw malformed()
-        val likes = data("users/$uid/likes/tracks", token = effectiveToken).optJSONObject("library")
+        val uid = accountUid(effectiveToken)
+        return AccountSnapshot(uid, likedTracks(uid, effectiveToken))
+    }
+
+    fun accountUid(token: String? = null): String {
+        val account = data("account/status", token = token).optJSONObject("account") ?: throw malformed()
+        return playlistIdentifier(account.opt("uid")) ?: throw malformed()
+    }
+
+    fun likedTracks(uid: String, token: String? = null): List<YandexTrack> {
+        val effectiveToken = token ?: savedToken()
+        val likes = data("users/${numericId(uid)}/likes/tracks", token = effectiveToken).optJSONObject("library")
             ?.optJSONArray("tracks")?.toObjects() ?: throw malformed()
         val ids = likes.mapNotNull { it.idString("id") }.distinct()
         val tracksById = fetchTracks(ids, effectiveToken).associateBy(YandexTrack::id)
-        return AccountSnapshot(uid, ids.map { tracksById[it] ?: YandexTrack(it, "Трек $it", "Метаданные недоступны") })
+        return ids.map { tracksById[it] ?: YandexTrack(it, "Трек $it", "Метаданные недоступны") }
     }
 
-    fun dislikes(uid: String): Set<String> {
-        val rows = data("users/$uid/dislikes/tracks").optJSONObject("library")?.optJSONArray("tracks").toObjects()
+    fun dislikes(uid: String, token: String? = null): Set<String> {
+        val rows = data("users/${numericId(uid)}/dislikes/tracks", token = token).optJSONObject("library")
+            ?.optJSONArray("tracks")?.toObjects() ?: throw malformed()
         return rows.mapNotNull { it.idString("id") }.toSet()
     }
 
     fun playlists(uid: String): List<MusicPlaylist> {
-        val own = result("users/$uid/playlists/list").arrayOrEmpty().toObjects().mapNotNull { MusicPlaylist.fromJson(it, uid) }
-        val liked = result("users/$uid/likes/playlists").arrayOrEmpty().toObjects().mapNotNull {
-            it.optJSONObject("playlist")?.let { p -> MusicPlaylist.fromJson(p) }
-        }
+        val token = savedToken()
+        val own = ownedPlaylists(uid, token)
+        val liked = likedPlaylists(uid, token)
         return (own + liked).distinctBy(MusicPlaylist::id)
     }
 
-    fun playlistTracks(playlist: MusicPlaylist): List<YandexTrack> {
-        val path = "users/" + playlist.owner + "/playlists/" + playlist.kind
-        val container = result(path) as? JSONObject ?: throw malformed()
+    fun ownedPlaylists(uid: String, token: String? = null): List<MusicPlaylist> =
+        playlistList("users/${numericId(uid)}/playlists/list", uid, token)
+
+    fun likedPlaylists(uid: String, token: String? = null): List<MusicPlaylist> =
+        playlistList("users/${numericId(uid)}/likes/playlists", null, token)
+
+    private fun playlistList(path: String, fallback: String?, token: String?): List<MusicPlaylist> {
+        val envelope = rawApi(path, token = token, extraHeaders = mapOf("Cache-Control" to "no-cache", "Pragma" to "no-cache"))
+        return try { parsePlaylistList(envelope.opt("result"), fallback) }
+        catch (_: IllegalArgumentException) { throw ApiException("Яндекс вернул непонятный список плейлистов.") }
+    }
+
+    fun playlistTracks(playlist: MusicPlaylist, token: String? = null): List<YandexTrack> {
+        val effectiveToken = token ?: savedToken()
+        val path = "users/" + numericId(playlist.owner) + "/playlists/" + numericId(playlist.kind)
+        val container = result(path, token = effectiveToken) as? JSONObject ?: throw malformed()
         val entries = container.optJSONArray("tracks").toObjects()
         val embedded = linkedMapOf<String, YandexTrack>()
         val ids = entries.mapNotNull { row ->
@@ -90,23 +112,24 @@ class MusicApi(context: Context, private val tokenStore: TokenStore,
             if (nested != null) embedded[nested.id] = nested
             nested?.id ?: row.idString("id")
         }
-        embedded.putAll(fetchTracks(ids.filterNot(embedded::containsKey).distinct()).associateBy(YandexTrack::id))
+        embedded.putAll(fetchTracks(ids.filterNot(embedded::containsKey).distinct(), effectiveToken).associateBy(YandexTrack::id))
         return ids.mapNotNull(embedded::get)
     }
 
-    fun react(uid: String, trackId: String, dislike: Boolean, remove: Boolean): Boolean {
+    fun react(uid: String, trackId: String, dislike: Boolean, remove: Boolean, token: String? = null): Boolean {
         val section = if (dislike) "dislikes" else "likes"
         val action = if (remove) "remove" else "add-multiple"
-        val result = data("users/$uid/$section/tracks/$action", method = "POST", form = listOf("track-ids" to trackId))
+        val result = data("users/${numericId(uid)}/$section/tracks/$action", method = "POST", form = listOf("track-ids" to trackId), token = token)
         return result.idString("revision")?.toLongOrNull()?.let { it >= 0 } == true
     }
 
-    fun waveStations(): List<WaveStation> = result("rotor/stations/list", listOf("language" to "ru"))
+    fun waveStations(token: String? = null): List<WaveStation> = result("rotor/stations/list", listOf("language" to "ru"), token)
         .arrayOrEmpty().toObjects().mapNotNull(WaveStation::fromJson).distinctBy(WaveStation::id)
 
-    fun personalWaveSettings(): JSONObject? = runCatching {
+    fun personalWaveSettings(): JSONObject? = try {
         result("rotor/station/user:onyourwave/info").arrayOrEmpty().optJSONObject(0)?.optJSONObject("settings2")
-    }.getOrNull()
+    } catch (cancelled: CancellationException) { throw cancelled }
+    catch (_: Exception) { null }
 
     fun setWaveSettings(station: String, mood: String, diversity: String, language: String) {
         val path = "rotor/station/" + pathPart(station) + "/settings3"
@@ -133,24 +156,24 @@ class MusicApi(context: Context, private val tokenStore: TokenStore,
     fun artistReference(trackId: String, knownId: String?): String =
         knownId ?: fetchTracks(listOf(trackId)).firstOrNull()?.artistId ?: throw ApiException("Не удалось найти страницу исполнителя.")
 
-    fun artistDetails(id: String): Pair<Artist, List<YandexTrack>> {
-        val result = data("artists/" + id + "/brief-info")
+    fun artistDetails(id: String, token: String? = null): Pair<Artist, List<YandexTrack>> {
+        val result = data("artists/" + id + "/brief-info", token = token)
         val artistObject = result.optJSONObject("artist") ?: throw malformed()
         val artist = Artist.fromJson(artistObject)
             ?: Artist.fromJson(JSONObject(artistObject.toString()).put("id", id)) ?: throw malformed()
         return artist to result.optJSONArray("popularTracks").toObjects().mapNotNull(YandexTrack::fromJson)
     }
 
-    fun artistAlbums(id: String, page: Int): Pair<List<MusicAlbum>, Boolean> {
+    fun artistAlbums(id: String, page: Int, token: String? = null): Pair<List<MusicAlbum>, Boolean> {
         val result = data("artists/$id/direct-albums",
-            listOf("page" to page.toString(), "page-size" to "20", "sort-by" to "year"))
+            listOf("page" to page.toString(), "page-size" to "20", "sort-by" to "year"), token = token)
         val albums = result.optJSONArray("albums").toObjects().mapNotNull(MusicAlbum::fromJson)
         val total = result.optJSONObject("pager")?.optInt("total", -1) ?: -1
         return albums to if (total >= 0) (page + 1) * 20 < total else albums.size == 20
     }
 
-    fun albumTracks(id: String): Pair<MusicAlbum, List<YandexTrack>> {
-        val result = data("albums/$id/with-tracks")
+    fun albumTracks(id: String, token: String? = null): Pair<MusicAlbum, List<YandexTrack>> {
+        val result = data("albums/$id/with-tracks", token = token)
         return parseAlbumTrackList(result) ?: throw malformed()
     }
 
@@ -161,7 +184,7 @@ class MusicApi(context: Context, private val tokenStore: TokenStore,
         return parseObject(response.body)
     }
 
-    fun tracks(ids: List<String>): List<YandexTrack> = fetchTracks(ids)
+    fun tracks(ids: List<String>, token: String? = null): List<YandexTrack> = fetchTracks(ids, token)
 
     private fun fetchTracks(ids: List<String>, token: String? = null): List<YandexTrack> =
         ids.distinct().chunked(100).flatMap { chunk ->
@@ -209,13 +232,17 @@ class MusicApi(context: Context, private val tokenStore: TokenStore,
         }
     }
 
-    private fun networkError(error: Exception): ApiException = ApiException(when (error) {
+    private fun networkError(error: Exception): ApiException {
+        refreshCancellation(error)?.let { throw it }
+        return ApiException(when (error) {
         is java.net.UnknownHostException -> "DNS не нашёл сервер. Попробуйте другую сеть."
         is java.net.SocketTimeoutException -> "Сервер не ответил вовремя."
         else -> "Проверьте подключение к интернету и повторите."
-    })
+        })
+    }
 
-    private fun savedToken(): String = tokenStore.read() ?: throw ApiException("Подключите аккаунт Яндекс Музыки.")
+    private fun savedToken(): String = readToken() ?: throw ApiException("Подключите аккаунт Яндекс Музыки.")
+    private fun numericId(raw: String): String = playlistIdentifier(raw) ?: throw malformed()
     private fun apiUrl(path: String, query: List<Pair<String, String>>): String {
         val suffix = if (query.isEmpty()) "" else query.joinToString("&", prefix = "?") { enc(it.first) + "=" + enc(it.second) }
         return "$base/" + path.trimStart('/') + suffix
